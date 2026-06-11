@@ -1,0 +1,118 @@
+parameters:
+  - name: environments
+    type: object
+
+  - name: terraformRoot
+    type: string
+    default: terraform
+
+  - name: planWithElevatedSC
+    type: boolean
+    default: false
+
+  - name: checkout
+    type: object
+    default: ["terraform-modules"]
+
+  - name: requiredAgent
+    type: string
+    default: linux
+    values:
+      - linux
+      - windows
+
+  - name: serviceConnectionUsage
+    type: string
+    default: "terraform"
+
+  - name: applicationName
+    type: string
+  
+  - name: terraformLockID
+    type: string
+    default: "none"
+
+stages:
+  - stage: validate_${{parameters.applicationName}}
+    displayName: Validation Terraform
+    variables:
+      - name: terraformFullRoot
+        value: $(Build.Repository.LocalPath)/${{ parameters.terraformRoot }}
+      - template: /common/constants/global.yaml@templates
+        parameters:
+          environmentName: "dev"
+
+    jobs:
+      - ${{each env in parameters.environments}}:
+          - deployment: plan_${{env.environmentName}}
+            displayName: Validate Terraform Plan - ${{env.environmentName}}
+            pool: 
+              name: ${{variables.pool_name}}
+              ${{ if eq(parameters.requiredAgent, 'windows') }}:
+                demands:
+                - ImageOverride -equals ${{ variables.windows_agent_version }}
+              ${{ else }}:
+                demands:
+                - ImageOverride -equals ${{ variables.ubuntu_agent_version }}
+            dependsOn:
+              - "${{each dependency in env.dependsOn}}":
+                  - "plan_${{dependency}}"
+            variables:
+              - name: terraformFullRoot
+                value: $(Build.Repository.LocalPath)/${{parameters.terraformRoot}}
+              - template: /common/constants/global.yaml@templates
+                parameters:
+                  environmentName: ${{ env.subscriptionEnvironment }}
+                  serviceConnectionUsage : ${{ parameters.serviceConnectionUsage }}
+                  planWithElevatedSC: ${{parameters.planWithElevatedSC}}
+
+              # TF VARS
+              - name: TF_VAR_ENVIRONMENT
+                value: ${{ env.environmentName }}
+              - name: TF_VAR_ENVIRONMENT_NAME
+                value: ${{ env.environmentName }}
+              - name: TF_VAR_APPLICATION_NAME
+                value: ${{ parameters.applicationName }}
+
+            environment: ${{ env.subscriptionEnvironment }}
+            timeoutInMinutes: 0
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - script: |
+                        git config --global --unset-all http.https://[org]]@dev.azure.com/.extraheader || true
+                        git config --global http.https://dev.azure.com/[org]/.extraheader "AUTHORIZATION: bearer $(System.AccessToken)"
+                      displayName: Clear Access Header
+
+                    - checkout: self
+                      path: s/self
+
+                    - ${{each repo in parameters.checkout}}:
+                        - checkout: ${{repo}}
+
+                    - template: /common/steps/config-load.yml@templates
+                      parameters:
+                        serviceConnection: ${{ variables.serviceConnectionPlan }}
+                        configEndpoint: ${{ variables.hubConfigEndpoint }}
+                        label: ${{ env.subscriptionEnvironment }}
+                        printEnv: true
+
+                    - template: /terraform/steps/init.yaml@templates
+                      parameters:
+                        serviceConnection: ${{ variables.serviceConnectionPlan }}
+                        backendSubscriptionId: ${{ variables.hubSubscriptionId }}
+                        backendAzureResourceGroupName: ${{ variables.backendAzureResourceGroupName }}
+                        backendAzureStorageAccountName: ${{ variables.backendAzureStorageAccountName }}
+                        backendAzureStorageAccountContainerName: ${{ variables.backendAzureStorageAccountContainerName }}
+                        backendAzureStorageAccountContainerKeyName: "${{ parameters.applicationName }}-${{ env.environmentName }}.tfstate"
+                        workingDirectory: ${{ variables.terraformFullRoot }}
+
+                    - template: /terraform/steps/plan.yaml@templates
+                      parameters:
+                        serviceConnection: ${{ variables.serviceConnectionPlan }}
+                        workingDirectory: ${{ variables.terraformFullRoot }}
+                        environmentName: ${{ env.environmentName }}
+                        planFileName: tfplan-${{ env.environmentName }}
+                        terraformLockID: ${{ parameters.terraformLockID }}
+                        stateLockRequired: false

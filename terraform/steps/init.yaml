@@ -1,0 +1,50 @@
+parameters:
+  - name: serviceConnection
+  - name: backendSubscriptionId
+  - name: backendAzureResourceGroupName
+  - name: backendAzureStorageAccountName
+  - name: backendAzureStorageAccountContainerName
+  - name: backendAzureStorageAccountContainerKeyName
+  - name: workingDirectory
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Terraform Init"
+    inputs:
+      azureSubscription: ${{ parameters.serviceConnection }}
+      scriptType: pscore
+      scriptLocation: inlineScript
+      addSpnToEnvironment: true
+      workingDirectory: ${{ parameters.workingDirectory }}
+      inlineScript: |
+        # Get settings from service connection
+        az account show 2>$null | ConvertFrom-Json | Set-Variable account
+        $subscriptionId = $account.id
+        $tenantId = $account.tenantId
+        $env:ARM_CLIENT_ID = $env:servicePrincipalId
+        $env:ARM_CLIENT_SECRET = $env:servicePrincipalKey
+        $env:ARM_TENANT_ID = $env:tenantId
+        $env:ARM_SUBSCRIPTION_ID = $subscriptionId
+        
+        $oidcToken ??= $env:idToken # requires addSpnToEnvironment: true
+        $isOidc = $oidcToken -ne $null
+        $clientId = $account.user.name
+        if($isOidc) {
+          $env:ARM_OIDC_TOKEN = $oidcToken
+          $env:ARM_CLIENT_ID = $clientId
+        }
+
+        # Set Azure AD
+        $env:ARM_USE_AZUREAD = true
+
+        $arguments = @()
+        $arguments += "init"
+        $arguments += "-backend-config=storage_account_name=${{ parameters.backendAzureStorageAccountName }}"
+        $arguments += "-backend-config=container_name=${{ parameters.backendAzureStorageAccountContainerName }}"
+        $arguments += "-backend-config=key=${{ parameters.backendAzureStorageAccountContainerKeyName }}"
+        $arguments += "-backend-config=resource_group_name=${{ parameters.backendAzureResourceGroupName }}"
+
+        # Run terraform init
+        $command = "terraform"
+        Write-Host "Running: $command $arguments using service connection ${{ parameters.serviceConnection }}"
+        & $command $arguments

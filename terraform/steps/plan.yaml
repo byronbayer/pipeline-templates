@@ -1,0 +1,105 @@
+parameters:
+- name: serviceConnection
+- name: workingDirectory
+- name: environmentName
+- name: planFileName
+  type: string
+- name: stateLockRequired
+  type: boolean
+  default: true
+- name: terraformLockID
+  default: "none"
+- name: terraformLocks
+  type: string
+  default: 'none'
+- name: terraform_action
+  displayName: Terraform Action to perform
+  type: string
+  default: apply
+  values:
+  - apply
+  - destroy
+
+steps:
+- task: AzureCLI@2
+  displayName: Terraform Plan for ${{ coalesce(parameters.terraform_action, 'Apply') }}
+  inputs:
+    azureSubscription: ${{ parameters.serviceConnection }}
+    scriptType: pscore
+    scriptLocation: inlineScript
+    addSpnToEnvironment: true
+    workingDirectory: ${{ parameters.workingDirectory }}
+    inlineScript: |
+      # Get settings from service connection
+      az account show 2>$null | ConvertFrom-Json | Set-Variable account
+      $subscriptionId = $account.id
+      $tenantId = $account.tenantId
+      $env:ARM_CLIENT_ID = $env:servicePrincipalId
+      $env:ARM_CLIENT_SECRET = $env:servicePrincipalKey
+      $env:ARM_TENANT_ID = $env:tenantId
+      $env:ARM_SUBSCRIPTION_ID = $subscriptionId
+
+      # Set Azure AD
+      $env:ARM_USE_AZUREAD = true
+
+      $oidcToken ??= $env:idToken # requires addSpnToEnvironment: true
+      $isOidc = $oidcToken -ne $null
+      $clientId = $account.user.name
+      if($isOidc) {
+        $env:ARM_OIDC_TOKEN = $oidcToken
+        $env:ARM_CLIENT_ID = $clientId
+      }
+
+      if($env:TERRAFORM_LOCK_ID -ne 'none'){
+        Write-Host "Attempting to unlock previously failed terraform lock with id: $($env:TERRAFORM_LOCK_ID) [Single Lock Passed]"
+        terraform force-unlock -force $env:TERRAFORM_LOCK_ID
+      }
+
+      write-host "TERRAFORM_LOCKS: $($env:TERRAFORM_LOCKS)"
+
+      if($env:TERRAFORM_LOCKS -ne 'none'){
+        $locks = $env:TERRAFORM_LOCKS -split ','
+        foreach($lock in $locks){
+          Write-Host "Attempting to unlock previously failed terraform lock with id: $lock [Multiple Locks Passed]"
+          terraform force-unlock -force $lock
+        }
+      }
+
+      # Run Terraform Plan
+      $command = "terraform"
+      $arguments = @()
+      $arguments += "plan"
+      if (Test-Path -Path env-vars) {
+        $arguments += "-var-file=env-vars/$($env:ENVIRONMENT).tfvars"
+      }
+      $arguments += "-out=${{ parameters.planFileName }}"
+      $arguments += "-input=false"
+
+      $stateLockRequired = $null
+      if ([bool]::TryParse($env:STATE_LOCK_REQUIRED, [ref]$stateLockRequired)) {
+        if ($stateLockRequired) {
+          $arguments += "-lock=true"
+        } else {
+          $arguments += "-lock=false"
+        }
+      }
+
+      if ($env:TERRAFORM_ACTION -eq 'destroy') {
+        if ("$($env:ENVIRONMENT)" -eq 'prd') {
+          echo "vso[task.complete result=error;]Destroying production environment is not allowed"
+          exit 1
+        }
+        else {
+          $arguments += "-destroy"
+        }
+      }
+
+      Write-Host "Running: $command $arguments"
+      & $command $arguments
+
+  env:
+    TERRAFORM_ACTION: ${{ coalesce(parameters.terraform_action, 'apply') }}
+    ENVIRONMENT: ${{ parameters.environmentName }}
+    TERRAFORM_LOCK_ID: ${{ parameters.terraformLockID }}
+    TERRAFORM_LOCKS: ${{ parameters.terraformLocks }}
+    STATE_LOCK_REQUIRED: ${{ parameters.stateLockRequired }}
