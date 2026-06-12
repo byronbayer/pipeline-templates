@@ -55,7 +55,8 @@ stages:
   - ${{each env in parameters.environments}}:
       - stage: plan_${{ env.environmentName }}_${{parameters.applicationName}}
         dependsOn:
-          - initialise_stage
+          - ${{ if eq(parameters.runInitialise, true) }}:
+              - initialise_stage
           - "${{each dependency in env.dependsOn}}":
               - "apply_${{dependency}}_${{parameters.applicationName}}"
         displayName: Terraform Plan ${{ env.environmentName }}
@@ -64,15 +65,16 @@ stages:
             value: $(Build.Repository.LocalPath)/${{ parameters.terraformRoot }}
           - template: /common/constants/global.yaml@templates
             parameters:
-              environmentName: ${{ env.subscriptionEnvironment }}
+              environmentName: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
               serviceConnectionUsage: ${{ parameters.serviceConnectionUsage }}
               planWithElevatedSC: ${{parameters.planWithElevatedSC}}
           - ${{ if eq(parameters.loadCentralVariables, true) }}:
-              - template: /common/variables/${{ env.subscriptionEnvironment }}.yaml@templates
+              - template: /common/variables/${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}.yaml@templates
 
           # TF VARS
-          - name: TF_VAR_IMAGE_TAG
-            value: $[stageDependencies.initialise_stage.versionDetail.outputs['docker.dockerVersionNumber']]
+          - ${{ if eq(parameters.runInitialise, true) }}:
+              - name: TF_VAR_IMAGE_TAG
+                value: $[stageDependencies.initialise_stage.versionDetail.outputs['docker.dockerVersionNumber']]
           - name: TF_VAR_ENVIRONMENT
             value: ${{ env.environmentName }}
           - name: TF_VAR_ENVIRONMENT_NAME
@@ -83,7 +85,7 @@ stages:
         jobs:
           - deployment: plan
             displayName: Plan with Terraform
-            pool: 
+            pool:
               name: ${{variables.pool_name}}
               ${{ if eq(parameters.requiredAgent, 'windows') }}:
                 demands:
@@ -95,7 +97,7 @@ stages:
             ${{ if ne(env.azdoEnvironmentName, '') }}: #allows for defined azure environment names to be used for approval gates
               environment: ${{ env.azdoEnvironmentName }}
             ${{ else }}:
-              environment: ${{ env.subscriptionEnvironment }}
+              environment: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
 
             timeoutInMinutes: 0
             strategy:
@@ -117,7 +119,7 @@ stages:
                       parameters:
                         serviceConnection: ${{ variables.serviceConnectionPlan }}
                         configEndpoint: ${{ variables.hubConfigEndpoint }}
-                        label: ${{ env.subscriptionEnvironment }}
+                        label: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
                         printEnv: true
 
                     - template: /terraform/steps/init.yaml@templates
@@ -188,15 +190,15 @@ stages:
                 value: "tst"
           - template: /common/constants/global.yaml@templates
             parameters:
-              environmentName: ${{env.subscriptionEnvironment}}
+              environmentName: ${{coalesce(env.subscriptionEnvironment, env.environmentName)}}
               serviceConnectionUsage: ${{ parameters.serviceConnectionUsage }}
           - ${{ if eq(parameters.loadCentralVariables, true) }}:
-              - template: /common/variables/${{ env.subscriptionEnvironment }}.yaml@templates
+              - template: /common/variables/${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}.yaml@templates
 
         jobs:
           - deployment: apply
             displayName: Apply with Terraform
-            pool: 
+            pool:
               name: ${{variables.pool_name}}
               ${{ if eq(parameters.requiredAgent, 'windows') }}:
                 demands:
@@ -208,8 +210,8 @@ stages:
             ${{ if ne(env.azdoEnvironmentName, '') }}: #allows for defined azure environment names to be used for approval gates
               environment: ${{ env.azdoEnvironmentName }}
             ${{ else }}:
-              environment: ${{ env.subscriptionEnvironment }}
-              
+              environment: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
+
             timeoutInMinutes: 0
             strategy:
               runOnce:
@@ -231,7 +233,7 @@ stages:
                         artifactName: "$(Build.BuildId)-planfiles-${{parameters.applicationName}}"
                         downloadPath: $(Build.SourcesDirectory)
                         itemPattern: "$(Build.BuildId)-planfiles-${{parameters.applicationName}}/**"
-                    
+
                     # Temp to cater for SevenIM repo
                     - task: CopyFiles@2
                       displayName: Copy terraform modules folder
@@ -242,12 +244,12 @@ stages:
                         TargetFolder: $(Build.SourcesDirectory)
                         CleanTargetFolder: false
                         OverWrite: true
-                        
+
                     - template: /common/steps/config-load.yml@templates
                       parameters:
                         serviceConnection: ${{ variables.serviceConnectionApply }}
                         configEndpoint: ${{variables.hubConfigEndpoint}}
-                        label: ${{ env.subscriptionEnvironment }}
+                        label: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
                         printEnv: true
 
                     - template: /terraform/steps/init.yaml@templates
