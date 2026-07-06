@@ -1,27 +1,19 @@
----
 parameters:
+  - name: org
+    type: string
+    default: org
+
   - name: environments
     type: object
-
-  - name: loadCentralVariables
-    type: boolean
-    default: true
-
-  - name: planWithElevatedSC
-    type: boolean
-    default: false
+    default: []
 
   - name: terraformRoot
     type: string
     default: terraform
 
-  - name: terraformLockID
-    type: string
-    default: "none"
-
   - name: checkout
     type: object
-    default: ["terraform-modules"]
+    default: []
 
   - name: requiredAgent
     type: string
@@ -30,188 +22,140 @@ parameters:
       - linux
       - windows
 
-  - name: applicationName
-    type: string
-
-  - name: terraform_action
-    displayName: Terraform Action to perform
-    type: string
-    default: "apply"
-    values:
-      - "apply"
-      - "destroy"
-
   - name: serviceConnectionUsage
     type: string
     default: "terraform"
 
-  - name: runInitialise
-    type: boolean
-    default: true
+  - name: applicationName
+    type: string
+    default: ""
+
+  - name: terraformLockID
+    type: string
+    default: "none"
+
+  - name: terraform_action
+    type: string
+    default: apply
+    values:
+      - apply
+      - destroy
 
 stages:
-  - ${{ if eq(parameters.runInitialise, true) }}:
-      - template: /common/stages/initialise-versioning.yml@templates
   - ${{each env in parameters.environments}}:
-      - stage: plan_${{ env.environmentName }}_${{parameters.applicationName}}
+
+      # ── Plan ────────────────────────────────────────────────────────────────
+      - stage: plan_${{env.environmentName}}_${{parameters.applicationName}}
+        displayName: Terraform Plan - ${{env.environmentName}}
         dependsOn:
-          - ${{ if eq(parameters.runInitialise, true) }}:
-              - initialise_stage
-          - "${{each dependency in env.dependsOn}}":
-              - "apply_${{dependency}}_${{parameters.applicationName}}"
-        displayName: Terraform Plan ${{ env.environmentName }}
+          - "${{each dep in env.dependsOn}}":
+            - "apply_${{dep}}_${{parameters.applicationName}}"
         variables:
           - name: terraformFullRoot
             value: $(Build.Repository.LocalPath)/${{ parameters.terraformRoot }}
           - template: /common/constants/global.yaml@templates
             parameters:
-              environmentName: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
+              org: ${{ parameters.org }}
+              environmentName: ${{ env.subscriptionEnvironment }}
               serviceConnectionUsage: ${{ parameters.serviceConnectionUsage }}
-              planWithElevatedSC: ${{parameters.planWithElevatedSC}}
-          - ${{ if eq(parameters.loadCentralVariables, true) }}:
-              - template: /common/variables/${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}.yaml@templates
-
-          # TF VARS
-          - ${{ if eq(parameters.runInitialise, true) }}:
-              - name: TF_VAR_IMAGE_TAG
-                value: $[stageDependencies.initialise_stage.versionDetail.outputs['docker.dockerVersionNumber']]
+              applicationName: ${{ parameters.applicationName }}
           - name: TF_VAR_ENVIRONMENT
-            value: ${{ env.environmentName }}
+            value: ${{env.environmentName}}
           - name: TF_VAR_ENVIRONMENT_NAME
-            value: ${{ env.environmentName }}
+            value: ${{env.environmentName}}
           - name: TF_VAR_APPLICATION_NAME
             value: ${{ parameters.applicationName }}
 
         jobs:
-          - deployment: plan
+          - job: plan
             displayName: Plan with Terraform
             pool:
-              name: ${{variables.pool_name}}
               ${{ if eq(parameters.requiredAgent, 'windows') }}:
-                demands:
-                - ImageOverride -equals ${{ variables.windows_agent_version }}
+                vmImage: windows-2022
               ${{ else }}:
-                demands:
-                - ImageOverride -equals ${{ variables.ubuntu_agent_version }}
-
-            ${{ if ne(env.azdoEnvironmentName, '') }}: #allows for defined azure environment names to be used for approval gates
-              environment: ${{ env.azdoEnvironmentName }}
-            ${{ else }}:
-              environment: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
-
+                vmImage: ubuntu-22.04
             timeoutInMinutes: 0
-            strategy:
-              runOnce:
-                deploy:
-                  steps:
-                    - script: |
-                        git config --global --unset-all http.https://[org]@dev.azure.com/.extraheader || true
-                        git config --global http.https://dev.azure.com/[org]/.extraheader "AUTHORIZATION: bearer $(System.AccessToken)"
-                      displayName: Clear Access Header
+            steps:
+              - script: |
+                  git config --global --unset-all http.https://dev.azure.com/.extraheader || true
+                  git config --global http.https://dev.azure.com/.extraheader "AUTHORIZATION: bearer $(System.AccessToken)"
+                displayName: Clear Access Header
 
-                    - checkout: self
-                      path: s/self
+              - checkout: self
+                path: s/self
 
-                    - ${{each repo in parameters.checkout}}:
-                        - checkout: ${{repo}}
+              - ${{each repo in parameters.checkout}}:
+                  - checkout: ${{repo}}
 
-                    - template: /common/steps/config-load.yml@templates
-                      parameters:
-                        serviceConnection: ${{ variables.serviceConnectionPlan }}
-                        configEndpoint: ${{ variables.hubConfigEndpoint }}
-                        label: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
-                        printEnv: true
+              - template: /terraform/steps/init.yaml@templates
+                parameters:
+                  serviceConnection: ${{ variables.serviceConnectionName }}
+                  workingDirectory: $(terraformFullRoot)
 
-                    - template: /terraform/steps/init.yaml@templates
-                      parameters:
-                        serviceConnection: ${{ variables.serviceConnectionPlan }}
-                        backendSubscriptionId: ${{ variables.hubSubscriptionId }}
-                        backendAzureResourceGroupName: ${{ variables.backendAzureResourceGroupName }}
-                        backendAzureStorageAccountName: ${{ variables.backendAzureStorageAccountName }}
-                        backendAzureStorageAccountContainerName: ${{ variables.backendAzureStorageAccountContainerName }}
-                        backendAzureStorageAccountContainerKeyName: "${{ parameters.applicationName }}-${{ env.environmentName }}.tfstate"
-                        workingDirectory: ${{ variables.terraformFullRoot }}
+              - template: /terraform/steps/plan.yaml@templates
+                parameters:
+                  serviceConnection: ${{ variables.serviceConnectionName }}
+                  workingDirectory: $(terraformFullRoot)
+                  environmentName: ${{env.environmentName}}
+                  planFileName: tfplan-${{env.environmentName}}
+                  terraformLockID: ${{ parameters.terraformLockID }}
+                  stateLockRequired: false
+                  terraform_action: ${{ parameters.terraform_action }}
 
-                    - template: /terraform/steps/plan.yaml@templates
-                      parameters:
-                        serviceConnection: ${{ variables.serviceConnectionPlan }}
-                        workingDirectory: ${{ variables.terraformFullRoot }}
-                        environmentName: ${{ env.environmentName }}
-                        terraformLockID: ${{ parameters.terraformLockID }}
-                        terraform_action: ${{ parameters.terraform_action }}
-                        planFileName: tfplan-${{ env.environmentName }}
+              - task: CopyFiles@2
+                displayName: Stage Terraform plan files
+                inputs:
+                  SourceFolder: $(terraformFullRoot)
+                  Contents: |
+                    **/*
+                    !.terraform/**/*
+                    !.git/**/*
+                    !.pipelines/**/*
+                  TargetFolder: $(Build.ArtifactsStagingDirectory)/planfiles
+                  CleanTargetFolder: true
+                  OverWrite: true
 
-                    - task: CopyFiles@2
-                      displayName: Copy terraform files
-                      inputs:
-                        SourceFolder: ${{variables.terraformFullRoot}}
-                        Contents: |
-                          **/*
-                          !.terraform/**/*
-                          !.git/**/*
-                          !.pipelines/**/*
-                        TargetFolder: "$(Build.ArtifactsStagingDirectory)/${{variables.terraformFullRoot}}"
-                        CleanTargetFolder: true
-                        OverWrite: true
+              - task: PublishBuildArtifacts@1
+                displayName: Publish plan artifact
+                inputs:
+                  PathtoPublish: $(Build.ArtifactsStagingDirectory)/planfiles
+                  ArtifactName: $(Build.BuildId)-planfiles-${{ parameters.applicationName }}
+                  publishLocation: Container
 
-                    # Temp to cater for SevenIM repo
-                    - task: CopyFiles@2
-                      displayName: Copy terraform modules folder
-                      inputs:
-                        SourceFolder: $(Build.Repository.LocalPath)
-                        Contents: |
-                          Modules/**
-                        TargetFolder: "$(Build.ArtifactsStagingDirectory)/${{variables.terraformFullRoot}}"
-                        CleanTargetFolder: false
-                        OverWrite: true
+              - pwsh: terraform show tfplan-${{env.environmentName}}
+                displayName: Show plan for review
+                workingDirectory: $(terraformFullRoot)
 
-                    - task: PublishBuildArtifacts@1
-                      inputs:
-                        PathtoPublish: "$(Build.ArtifactsStagingDirectory)/${{variables.terraformFullRoot}}"
-                        ArtifactName: "$(Build.BuildId)-planfiles-${{parameters.applicationName}}"
-                        publishLocation: "Container"
-
-                    - pwsh: terraform show tfplan-${{ env.environmentName }}
-                      displayName: Show the Plan for Review
-                      workingDirectory: ${{ variables.terraformFullRoot }}
-
+      # ── Apply ───────────────────────────────────────────────────────────────
       - stage: apply_${{env.environmentName}}_${{parameters.applicationName}}
-        displayName: Terraform Apply ${{env.environmentName}}
+        displayName: Terraform Apply - ${{env.environmentName}}
         dependsOn: plan_${{env.environmentName}}_${{parameters.applicationName}}
         variables:
-          - ${{ if eq(env.environmentName, 'prd') }}:
-              - name: hubEnvironment
-                value: "prd"
-          - ${{ elseif eq(env.environmentName, 'stg') }}:
-              - name: hubEnvironment
-                value: "stg"
-          - ${{ else }}:
-              - name: hubEnvironment
-                value: "tst"
           - template: /common/constants/global.yaml@templates
             parameters:
-              environmentName: ${{coalesce(env.subscriptionEnvironment, env.environmentName)}}
+              org: ${{ parameters.org }}
+              environmentName: ${{ env.subscriptionEnvironment }}
               serviceConnectionUsage: ${{ parameters.serviceConnectionUsage }}
-          - ${{ if eq(parameters.loadCentralVariables, true) }}:
-              - template: /common/variables/${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}.yaml@templates
+              applicationName: ${{ parameters.applicationName }}
+          - name: TF_VAR_ENVIRONMENT
+            value: ${{env.environmentName}}
+          - name: TF_VAR_ENVIRONMENT_NAME
+            value: ${{env.environmentName}}
+          - name: TF_VAR_APPLICATION_NAME
+            value: ${{ parameters.applicationName }}
 
         jobs:
           - deployment: apply
             displayName: Apply with Terraform
-            pool:
-              name: ${{variables.pool_name}}
-              ${{ if eq(parameters.requiredAgent, 'windows') }}:
-                demands:
-                - ImageOverride -equals ${{ variables.windows_agent_version }}
-              ${{ else }}:
-                demands:
-                - ImageOverride -equals ${{ variables.ubuntu_agent_version }}
-
-            ${{ if ne(env.azdoEnvironmentName, '') }}: #allows for defined azure environment names to be used for approval gates
+            ${{ if ne(env.azdoEnvironmentName, '') }}:
               environment: ${{ env.azdoEnvironmentName }}
             ${{ else }}:
-              environment: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
-
+              environment: ${{ env.subscriptionEnvironment }}
+            pool:
+              ${{ if eq(parameters.requiredAgent, 'windows') }}:
+                vmImage: windows-2022
+              ${{ else }}:
+                vmImage: ubuntu-22.04
             timeoutInMinutes: 0
             strategy:
               runOnce:
@@ -220,50 +164,28 @@ stages:
                     - download: none
 
                     - script: |
-                        git config --global --unset-all http.https://[org]@dev.azure.com/.extraheader || true
-                        git config --global http.https://dev.azure.com/[org]/.extraheader "AUTHORIZATION: bearer $(System.AccessToken)"
+                        git config --global --unset-all http.https://dev.azure.com/.extraheader || true
+                        git config --global http.https://dev.azure.com/.extraheader "AUTHORIZATION: bearer $(System.AccessToken)"
                       displayName: Clear Access Header
 
                     - ${{each repo in parameters.checkout}}:
                         - checkout: ${{repo}}
 
                     - task: DownloadBuildArtifacts@0
+                      displayName: Download plan artifact
                       inputs:
-                        buildType: "current"
-                        artifactName: "$(Build.BuildId)-planfiles-${{parameters.applicationName}}"
+                        buildType: current
+                        artifactName: $(Build.BuildId)-planfiles-${{ parameters.applicationName }}
                         downloadPath: $(Build.SourcesDirectory)
-                        itemPattern: "$(Build.BuildId)-planfiles-${{parameters.applicationName}}/**"
-
-                    # Temp to cater for SevenIM repo
-                    - task: CopyFiles@2
-                      displayName: Copy terraform modules folder
-                      inputs:
-                        SourceFolder: "$(Build.SourcesDirectory)/$(Build.BuildId)-planfiles-${{parameters.applicationName}}"
-                        Contents: |
-                          Modules/**
-                        TargetFolder: $(Build.SourcesDirectory)
-                        CleanTargetFolder: false
-                        OverWrite: true
-
-                    - template: /common/steps/config-load.yml@templates
-                      parameters:
-                        serviceConnection: ${{ variables.serviceConnectionApply }}
-                        configEndpoint: ${{variables.hubConfigEndpoint}}
-                        label: ${{ coalesce(env.subscriptionEnvironment, env.environmentName) }}
-                        printEnv: true
 
                     - template: /terraform/steps/init.yaml@templates
                       parameters:
-                        serviceConnection: ${{ variables.serviceConnectionApply }}
-                        backendSubscriptionId: ${{ variables.hubSubscriptionId }}
-                        backendAzureResourceGroupName: ${{ variables.backendAzureResourceGroupName }}
-                        backendAzureStorageAccountName: ${{ variables.backendAzureStorageAccountName }}
-                        backendAzureStorageAccountContainerName: ${{ variables.backendAzureStorageAccountContainerName }}
-                        backendAzureStorageAccountContainerKeyName: "${{ parameters.applicationName }}-${{ env.environmentName }}.tfstate"
-                        workingDirectory: "$(Build.SourcesDirectory)/$(Build.BuildId)-planfiles-${{parameters.applicationName}}"
+                        serviceConnection: ${{ variables.serviceConnectionName }}
+                        workingDirectory: $(Build.SourcesDirectory)/$(Build.BuildId)-planfiles-${{ parameters.applicationName }}
 
                     - template: /terraform/steps/apply.yaml@templates
                       parameters:
-                        serviceConnection: ${{ variables.serviceConnectionApply }}
-                        workingDirectory: "$(Build.SourcesDirectory)/$(Build.BuildId)-planfiles-${{parameters.applicationName}}"
-                        environmentName: ${{ env.environmentName }}
+                        serviceConnection: ${{ variables.serviceConnectionName }}
+                        workingDirectory: $(Build.SourcesDirectory)/$(Build.BuildId)-planfiles-${{ parameters.applicationName }}
+                        environmentName: ${{env.environmentName}}
+                        terraform_action: ${{ parameters.terraform_action }}

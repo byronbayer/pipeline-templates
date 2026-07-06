@@ -1,13 +1,33 @@
 parameters:
   - name: serviceConnection
-  - name: backendSubscriptionId
-  - name: backendAzureResourceGroupName
-  - name: backendAzureStorageAccountName
-  - name: backendAzureStorageAccountContainerName
-  - name: backendAzureStorageAccountContainerKeyName
+    type: string
   - name: workingDirectory
+  - name: terraformVersion
+    default: latest
 
 steps:
+  - task: TerraformInstaller@1
+    displayName: Install Terraform
+    inputs:
+      terraformVersion: ${{ parameters.terraformVersion }}
+
+  - pwsh: |
+      Write-Host "backendAzureStorageAccountName:          $(backendAzureStorageAccountName)"
+      Write-Host "backendAzureStorageAccountContainerName: $(backendAzureStorageAccountContainerName)"
+      Write-Host "backendAzureKey:                         $(backendAzureKey)"
+      Write-Host "backendAzureResourceGroupName:           $(backendAzureResourceGroupName)"
+      $missing = @()
+      if ([string]::IsNullOrWhiteSpace('$(backendAzureStorageAccountName)'))      { $missing += 'backendAzureStorageAccountName' }
+      if ([string]::IsNullOrWhiteSpace('$(backendAzureStorageAccountContainerName)')) { $missing += 'backendAzureStorageAccountContainerName' }
+      if ([string]::IsNullOrWhiteSpace('$(backendAzureKey)'))                     { $missing += 'backendAzureKey' }
+      if ([string]::IsNullOrWhiteSpace('$(backendAzureResourceGroupName)'))       { $missing += 'backendAzureResourceGroupName' }
+      if ($missing.Count -gt 0) {
+        Write-Error "Required backend variable(s) are blank: $($missing -join ', ')"
+        exit 1
+      }
+      Write-Host "Backend variables validated."
+    displayName: Validate backend variables
+
   - task: AzureCLI@2
     displayName: "Terraform Init"
     inputs:
@@ -25,7 +45,7 @@ steps:
         $env:ARM_CLIENT_SECRET = $env:servicePrincipalKey
         $env:ARM_TENANT_ID = $env:tenantId
         $env:ARM_SUBSCRIPTION_ID = $subscriptionId
-        
+
         $oidcToken ??= $env:idToken # requires addSpnToEnvironment: true
         $isOidc = $oidcToken -ne $null
         $clientId = $account.user.name
@@ -37,14 +57,40 @@ steps:
         # Set Azure AD
         $env:ARM_USE_AZUREAD = true
 
+        # Configure git credentials for private Azure DevOps module sources.
+        # GIT_CONFIG_GLOBAL ensures the token reaches git subprocesses spawned by
+        # terraform go-getter, bypassing Windows Credential Manager.
+        # Note: enforceReferencedRepoScopedToken is enabled on this project, so
+        # terraform-modules must be checked out in the job for the token to have scope.
+        $gitCfg = Join-Path $env:TEMP "terraform-modules.gitcfg"
+        $cfgLines = @(
+            "[credential]",
+            "    helper =",
+            "[http `"https://dev.azure.com/`"]",
+            "    extraHeader = AUTHORIZATION: bearer $($env:SYSTEM_ACCESSTOKEN)"
+        )
+        [System.IO.File]::WriteAllText($gitCfg, ($cfgLines -join "`n") + "`n")
+        $env:GIT_CONFIG_GLOBAL = $gitCfg
+
         $arguments = @()
         $arguments += "init"
-        $arguments += "-backend-config=storage_account_name=${{ parameters.backendAzureStorageAccountName }}"
-        $arguments += "-backend-config=container_name=${{ parameters.backendAzureStorageAccountContainerName }}"
-        $arguments += "-backend-config=key=${{ parameters.backendAzureStorageAccountContainerKeyName }}"
-        $arguments += "-backend-config=resource_group_name=${{ parameters.backendAzureResourceGroupName }}"
+        $arguments += "-backend-config=storage_account_name=$(backendAzureStorageAccountName)"
+        $arguments += "-backend-config=container_name=$(backendAzureStorageAccountContainerName)"
+        $arguments += "-backend-config=key=$(backendAzureKey)"
+        $arguments += "-backend-config=resource_group_name=$(backendAzureResourceGroupName)"
+        # Pass explicit subscription and force Azure AD auth when the backend lives in a
+        # different subscription to the provider (global service connection scenario).
+        # The management storage account has key-based auth disabled, so use_azuread_auth
+        # is required; use_oidc alone does not suppress key-based storage access.
+        $backendSubId = '$(backendAzureSubscriptionId)'
+        if ($backendSubId -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+          $arguments += "-backend-config=subscription_id=$backendSubId"
+          $arguments += "-backend-config=use_azuread_auth=true"
+        }
 
         # Run terraform init
         $command = "terraform"
         Write-Host "Running: $command $arguments using service connection ${{ parameters.serviceConnection }}"
         & $command $arguments
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)

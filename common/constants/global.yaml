@@ -1,0 +1,53 @@
+parameters:
+  - name: org
+    type: string
+    default: org
+
+  - name: environmentName
+    type: string
+    default: dev
+
+  - name: serviceConnectionUsage
+    type: string
+    default: "terraform"
+
+  - name: applicationName
+    type: string
+    default: ""
+  
+variables:
+  - name: managementSubscriptionId
+    value: ''
+  - name: connectivitySubscriptionId
+    value: ''
+  - name: identitySubscriptionId
+    value: ''
+  - name: securitySubscriptionId
+    value: ''
+
+  # Switch to ${{ parameters.org }}-pool once Managed DevOps Pools are provisioned
+  - name: pool_name
+    value: Azure Pipelines
+  
+  - name: ubuntu_agent_version
+    value: ubuntu-22.04
+
+  - name: windows_agent_version
+    value: windows-2022
+
+  - ${{ if eq(parameters.serviceConnectionUsage, 'global') }}:
+    - name: serviceConnectionName
+      value: ${{ parameters.org }}-platform-global-mg-azdo
+    - name: backendAzureResourceGroupName
+      value: ${{ parameters.org }}-platform-mgmt-tfstate-rg
+    - name: backendAzureStorageAccountName
+      value: ${{ parameters.org }}pltmgmttfstatest
+    - name: backendAzureStorageAccountContainerName
+      value: alz-platform-tfstate
+    - name: backendAzureKey
+      value: prod/${{ parameters.applicationName }}/terraform.tfstate
+    - name: backendAzureSubscriptionId
+      value: ''
+  - ${{ else }}:
+    - name: serviceConnectionName
+      value: ${{ parameters.org }}-${{ parameters.environmentName }}-${{ parameters.serviceConnectionUsage }}-sub-azdo

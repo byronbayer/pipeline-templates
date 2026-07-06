@@ -1,5 +1,6 @@
 parameters:
 - name: serviceConnection
+  type: string
 - name: workingDirectory
 - name: environmentName
 - name: planFileName
